@@ -1,0 +1,154 @@
+name: Jira · Code Review
+
+on:
+  push:
+    branches:
+      - 'jira/**'
+
+permissions: {}
+
+jobs:
+  update-jira:
+    if: ${{ !github.event.deleted && github.event.head_commit != null }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      JIRA_SITE: ${{ vars.JIRA_SITE }}
+      JIRA_PROJECT_KEY: ${{ vars.JIRA_PROJECT_KEY }}
+      JIRA_REVIEWER_ACCOUNT_ID: ${{ vars.JIRA_REVIEWER_ACCOUNT_ID }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+    steps:
+      - name: Actualizar ticket de Jira
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          from urllib.error import HTTPError
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          def setting(name):
+              value = os.environ.get(name, "").strip()
+              if not value:
+                  raise SystemExit(f"Configura {name} en GitHub Actions.")
+              return value
+
+
+          def text(value):
+              return {"type": "text", "text": value}
+
+
+          def paragraph(*parts):
+              return {"type": "paragraph", "content": list(parts)}
+
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+              event = json.load(file)
+
+          commit = event["head_commit"]
+          branch = os.environ["GITHUB_REF_NAME"]
+          message = commit["message"]
+          project = setting("JIRA_PROJECT_KEY").upper()
+          pattern = re.compile(
+              rf"(?<![A-Z0-9]){re.escape(project)}-[1-9][0-9]*(?![A-Z0-9])",
+              re.IGNORECASE,
+          )
+
+          # La rama tiene prioridad. El mensaje del último commit es el respaldo.
+          candidates = pattern.findall(branch) or pattern.findall(message)
+          keys = {candidate.upper() for candidate in candidates}
+          if not keys:
+              raise SystemExit(f"No se encontró una clave {project}-número.")
+          if len(keys) != 1:
+              raise SystemExit("Se encontró más de un ticket. Usa una rama con una sola clave.")
+          issue_key = keys.pop()
+
+          site = setting("JIRA_SITE").rstrip("/")
+          if not re.fullmatch(r"https://[A-Za-z0-9-]+\.atlassian\.net", site):
+              raise SystemExit("JIRA_SITE debe ser https://tu-sitio.atlassian.net")
+          reviewer = setting("JIRA_REVIEWER_ACCOUNT_ID")
+          credentials = f"{setting('JIRA_EMAIL')}:{setting('JIRA_API_TOKEN')}"
+          auth = base64.b64encode(credentials.encode("utf-8")).decode("ascii")
+          opener = build_opener(NoRedirect())
+          issue_path = f"/issue/{issue_key}"
+
+
+          def jira(method, path, payload=None):
+              request = Request(
+                  f"{site}/rest/api/3{path}",
+                  data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+                  headers={
+                      "Authorization": f"Basic {auth}",
+                      "Accept": "application/json",
+                      "Content-Type": "application/json",
+                  },
+                  method=method,
+              )
+              try:
+                  with opener.open(request, timeout=25) as response:
+                      body = response.read()
+                      return json.loads(body) if body else None
+              except HTTPError as error:
+                  raise SystemExit(f"Jira respondió HTTP {error.code} en {method} {path}.") from None
+
+
+          issue = jira("GET", f"{issue_path}?fields=status")
+          transition = None
+          if issue["fields"]["status"]["name"].casefold() != "code review":
+              transitions = jira("GET", f"{issue_path}/transitions")["transitions"]
+              transition = next(
+                  (item for item in transitions if item["to"]["name"].casefold() == "code review"),
+                  None,
+              )
+              if transition is None:
+                  raise SystemExit(f"{issue_key} no tiene una transición disponible a Code Review.")
+
+          fields = jira("GET", f"{issue_path}/editmeta")["fields"]
+          matches = [
+              (field_id, field) for field_id, field in fields.items()
+              if field_id.startswith("customfield_") and field["name"].casefold() == "code reviewer"
+          ]
+          if len(matches) != 1:
+              raise SystemExit("Se necesita un único campo editable llamado Code Reviewer.")
+          field_id, field = matches[0]
+          schema = field["schema"]
+          person = {"accountId": reviewer}
+          if schema.get("type") == "user":
+              value = person
+          elif schema.get("type") == "array" and schema.get("items") == "user":
+              value = [person]
+          else:
+              raise SystemExit("Code Reviewer debe ser un campo de usuario o de personas.")
+
+          jira("PUT", issue_path, {"fields": {field_id: value}})
+          if transition is not None:
+              jira("POST", f"{issue_path}/transitions", {"transition": {"id": transition["id"]}})
+
+          sha = commit["id"]
+          commit_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/commit/{sha}"
+          author = commit.get("author") or {}
+          link = text(sha[:12])
+          link["marks"] = [{"type": "link", "attrs": {"href": commit_url}}]
+          message_lines = message.splitlines() or ["(sin mensaje)"]
+          jira("POST", f"{issue_path}/comment", {"body": {
+              "type": "doc",
+              "version": 1,
+              "content": [
+                  paragraph(text(f"Autor: {author.get('name') or author.get('username') or 'Sin nombre'}")),
+                  paragraph(text(f"Rama: {branch}")),
+                  paragraph(text("Mensaje del commit")),
+                  *[paragraph(text(line)) if line else {"type": "paragraph"} for line in message_lines],
+                  paragraph(text("Commit: "), link),
+              ],
+          }})
+          print(f"{issue_key} actualizado con el commit {sha[:12]}.")
+          PY
